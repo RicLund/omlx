@@ -1501,3 +1501,39 @@ def test_route_preflight_lends_offload_slots_to_the_transient_only():
     scheduler._memory_hard_watermark_bytes = est.kv_exact - 1
     with pytest.raises(PrefillMemoryExceededError):
         scheduler.preflight_or_raise(num_prompt_tokens=32768)
+
+
+def test_idle_flat_overhead_recovery_preserves_real_pressure(monkeypatch):
+    scheduler = _make_scheduler()
+    _attach_qwen4_profile(scheduler)
+    scheduler._prefill_memory_guard = True
+    gib = 1024**3
+    current = 30 * gib
+    scheduler._memory_limit_bytes = 31 * gib
+    scheduler._memory_hard_limit_bytes = 31 * gib
+    scheduler._memory_abort_limit_bytes = 36 * gib
+    monkeypatch.setattr(scheduler, "_current_usage_bytes", lambda **kw: current)
+    tracker = scheduler._prefill_transient_tracker
+    floor = scheduler._prefill_min_chunk_tokens
+    tracker.observe_flat_overhead(floor, 2 * gib, static_bytes=0)
+    tracker.record_flat_reclaim(2 * gib)
+    for rid in ("first", "first", "second"):
+        with pytest.raises(PrefillMemoryExceededError):
+            scheduler.preflight_or_raise(num_prompt_tokens=2048, request_id=rid)
+
+    scheduler._admission_paused = True
+    with pytest.raises(PrefillMemoryExceededError):
+        scheduler.preflight_or_raise(num_prompt_tokens=2048)
+    scheduler._admission_paused = False
+    scheduler.preflight_or_raise(num_prompt_tokens=2048)
+    assert tracker.flat_overhead_charge_for(False, floor) == 0
+    current = 31 * gib
+    with pytest.raises(PrefillMemoryExceededError):
+        scheduler.preflight_or_raise(num_prompt_tokens=2048)
+
+    current = 30 * gib
+    tracker.observe_flat_overhead(floor, 2 * gib, static_bytes=0)
+    tracker.record_flat_reclaim(2 * gib)
+    for rid in ("third", "fourth", "fifth"):
+        with pytest.raises(PrefillMemoryExceededError):
+            scheduler.preflight_or_raise(num_prompt_tokens=2048, request_id=rid)

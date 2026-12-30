@@ -3066,6 +3066,11 @@ class Scheduler:
         self._prefill_transient_tracker = PrefillTransientTracker(
             model_id=_tracker_model_id
         )
+        self._flat_stalls: dict[bool, deque[tuple[str, float]]] = {
+            False: deque(maxlen=2),
+            True: deque(maxlen=2),
+        }
+        self._flat_relearn_after = 0.0
         # (pool bytes, tokens) left by the last prefill chunk until a clear.
         self._prefill_chunk_pool: tuple[int, int] | None = None
         self._pool_release: tuple[float, int] | None = None
@@ -6265,6 +6270,8 @@ class Scheduler:
             and request_id not in self._throttle_notified_requests
         ):
             self._throttle_notified_requests.add(request_id)
+            if requested >= 2 * n and n <= 4 * min_chunk:
+                self._note_flat_stall(request_id, gathered_core, target - current)
             binding_str, advice = describe_ceiling_binding(
                 static=self._memory_static_ceiling_bytes,
                 dynamic=self._memory_dynamic_ceiling_bytes,
@@ -14231,6 +14238,7 @@ class Scheduler:
                 reason="prefill_preflight",
             )
 
+            self._note_flat_refusal(request.request_id, est, hard_limit - current)
             message = self._format_rejection_message(
                 estimated=est.estimated,
                 current=current,
@@ -14391,6 +14399,74 @@ class Scheduler:
             f"({' - '.join(parts)}). {advice}."
         )
 
+    def _note_flat_stall(self, request_id: str, gathered: bool, room: int) -> None:
+        if not self._prefill_flat_overhead_enabled() or self._prefill_speed_priority:
+            return
+        now = time.monotonic()
+        if now < self._flat_relearn_after or room <= 0:
+            return
+        charge = self._prefill_transient_tracker.flat_overhead_charge_for(
+            gathered, self._prefill_min_chunk_tokens
+        )
+        if charge < room * self._prefill_safe_zone_ratio:
+            return
+        stalls = self._flat_stalls[gathered]
+        if not stalls or stalls[-1][0] != request_id:
+            stalls.append((request_id, now))
+
+    def _note_flat_refusal(
+        self, request_id: str, est: _AdmissionEstimate, room: int
+    ) -> None:
+        if est.kv_exact < room:
+            gathered = self._qwen4_text_gathered_pricing(
+                query_tokens=est.floor_chunk, cache_tokens=est.kv_len
+            )
+            self._note_flat_stall(request_id, gathered, room)
+
+    def _relearn_flat_overhead(self, est: _AdmissionEstimate, current: int) -> bool:
+        if not any(self._flat_stalls.values()):
+            return False
+        gathered = self._qwen4_text_gathered_pricing(
+            query_tokens=est.floor_chunk, cache_tokens=est.kv_len
+        )
+        stalls = self._flat_stalls[gathered]
+        now = time.monotonic()
+        if len(stalls) < 2 or now - stalls[0][1] > 300:
+            return False
+        if (
+            self._admission_paused
+            or self.has_requests()
+            or self.requests
+            or self._inflight_store_futures
+            or self._prefill_speed_priority
+            or not self._prefill_flat_overhead_enabled()
+            or not 0 < current < self._memory_limit_bytes
+        ):
+            return False
+        tracker = self._prefill_transient_tracker
+        charge = tracker.flat_overhead_charge_for(gathered, est.floor_chunk)
+        room = min(self._admission_limit_bytes(), self._prefill_peak_target()) - current
+        # Refusals cannot produce a fresh sample. Only relearn when the static
+        # floor and resident KV fit comfortably without the historical charge.
+        if (
+            room <= 0
+            or charge < room * self._prefill_safe_zone_ratio
+            or est.kv_exact + est.transient - charge
+            > room * self._prefill_safe_zone_ratio
+        ):
+            return False
+        tracker.reset_history(gathered_core=gathered)
+        for history in self._flat_stalls.values():
+            history.clear()
+        self._flat_relearn_after = now + 1800
+        logger.info(
+            "Idle prefill recalibration: gathered=%s charge=%d headroom=%d",
+            gathered,
+            charge,
+            room,
+        )
+        return True
+
     def preflight_or_raise(
         self,
         *,
@@ -14431,6 +14507,13 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
+        if self._relearn_flat_overhead(est, current):
+            est = self._admission_estimate(
+                num_prompt_tokens=num_prompt_tokens,
+                cached_tokens=cached_tokens,
+                current=current,
+            )
+
         # Invariant: slots return at the next decode step, so they lend no room to KV.
         credit = min(self._releasable_offload_bytes(), est.transient)
         credit += self._releasable_hot_cache_credit(
@@ -14438,6 +14521,7 @@ class Scheduler:
         )
         admission_limit = self._admission_limit_bytes()
         if est.estimated - credit > admission_limit:
+            self._note_flat_refusal(request_id, est, admission_limit - current)
             message = self._format_rejection_message(
                 estimated=est.estimated,
                 current=current,
