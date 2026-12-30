@@ -173,6 +173,10 @@ def _throttle_ctx(
         config=SimpleNamespace(prefill_step_size=2048),
     )
     # Bind the real helper methods so the stand-in behaves like a Scheduler.
+    ns._note_flat_stall = Scheduler._note_flat_stall.__get__(ns, Scheduler)
+    ns._prefill_flat_overhead_enabled = Scheduler._prefill_flat_overhead_enabled.__get__(
+        ns, Scheduler
+    )
     ns._snap_chunk_size = Scheduler._snap_chunk_size.__get__(ns, Scheduler)
     ns._current_usage_bytes = Scheduler._current_usage_bytes.__get__(ns, Scheduler)
     ns._predicted_chunk_transient = Scheduler._predicted_chunk_transient.__get__(
